@@ -12,6 +12,9 @@ def workflow_resume(
     input_values: list[str] | None = cli.typer.Option(
         None, "--input", "-i", help="Updated input values as key=value pairs"
     ),
+    stale_recovery_reason: str | None = cli.typer.Option(
+        None, "--recover-stale-lease", help="Reason the expired previous owner is safe to recover"
+    ),
     json_output: bool = cli.typer.Option(
         False,
         "--json",
@@ -20,7 +23,6 @@ def workflow_resume(
 ):
     """Resume a paused or failed workflow run."""
     from ..integrations.installer import IntegrationInstallError
-    from ._execution import CheckpointError
     from .engine import RunState, WorkflowEngine
 
     project_root = cli._require_specify_project(load_integrations=False)
@@ -69,6 +71,7 @@ def workflow_resume(
         err.print(f"[red]Resume failed:[/red] {cli._escape_markup(str(exc))}")
         raise cli.typer.Exit(1)
 
+    legacy_origin = None
     if pre_state.installed_workflow_id is not None:
         try:
             owner_root = resume_state._resolve_run_owner_root(
@@ -79,18 +82,17 @@ def workflow_resume(
             raise cli.typer.Exit(1)
         cli._require_enabled_workflow(owner_root, pre_state.installed_workflow_id, err)
     elif not pre_state.installed_origin_tracked:
-        if cli._require_enabled_workflow(project_root, pre_state.workflow_id, err):
-            pre_state.installed_workflow_id = pre_state.workflow_id
-        pre_state.installed_origin_tracked = True
-        try:
-            pre_state.save()
-        except (OSError, CheckpointError) as exc:
-            err.print(f"[red]Resume failed:[/red] {cli._escape_markup(str(exc))}")
-            raise cli.typer.Exit(1)
+        known = cli._require_enabled_workflow(project_root, pre_state.workflow_id, err)
+        legacy_origin = (True, pre_state.workflow_id if known else None)
 
     try:
         with cli._stdout_to_stderr_when(json_output):
-            state = engine.resume(run_id, inputs or None)
+            resume_options = {}
+            if stale_recovery_reason is not None:
+                resume_options["stale_recovery_reason"] = stale_recovery_reason
+            if legacy_origin is not None:
+                resume_options["legacy_origin"] = legacy_origin
+            state = engine.resume(run_id, inputs or None, **resume_options)
     except FileNotFoundError as exc:
         if engine._execution_state.get() is not None:
             cli._fail_workflow_execution(

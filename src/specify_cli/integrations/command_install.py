@@ -65,13 +65,17 @@ def integration_install(
         console.print("No files were changed.")
         raise typer.Exit(0)
 
+    raw_options, parsed_options = _resolve_integration_options(
+        integration, current, key, integration_options
+    )
+
     if installed_keys and not force:
         unsafe_keys = []
         for installed_key in installed_keys:
             installed_integration = get_integration(installed_key)
-            if not installed_integration or not getattr(installed_integration, "multi_install_safe", False):
+            if not installed_integration or not installed_integration.is_multi_install_safe(project_root=project_root):
                 unsafe_keys.append(installed_key)
-        if unsafe_keys or not getattr(integration, "multi_install_safe", False):
+        if unsafe_keys or not integration.is_multi_install_safe(project_root=project_root, parsed_options=parsed_options):
             console.print(
                 f"[red]Error:[/red] Installed integrations: {', '.join(installed_keys)}."
             )
@@ -96,9 +100,6 @@ def integration_install(
     # Build parsed options from --integration-options so the integration
     # can determine its effective invoke separator before shared infra
     # is installed.
-    raw_options, parsed_options = _resolve_integration_options(
-        integration, current, key, integration_options
-    )
     _preflight_setup_or_exit(
         integration, project_root, parsed_options, selected_script, "install"
     )

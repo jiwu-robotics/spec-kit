@@ -29,8 +29,9 @@ def _json_line(payload: object) -> str:
 
 
 def _help_text(argv0: str) -> str:
-    return f"""Usage: {argv0} [--json]
+    return f"""Usage: {argv0} [--json] [--paths-only]
   --json    Output results in JSON format
+  --paths-only  Resolve paths without writing files
   --help    Show this help message
 """
 
@@ -38,9 +39,12 @@ def _help_text(argv0: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     args = list(argv if argv is not None else sys.argv[1:])
     json_mode = False
+    paths_only = False
     for arg in args:
         if arg == "--json":
             json_mode = True
+        elif arg == "--paths-only":
+            paths_only = True
         elif arg in {"--help", "-h"}:
             sys.stdout.write(_help_text(sys.argv[0]))
             return 0
@@ -49,12 +53,22 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     try:
-        paths = get_feature_paths(script_file=Path(__file__))
+        paths = get_feature_paths(no_persist=paths_only, script_file=Path(__file__))
     except SystemExit as exc:
         if exc.code == 0:
             return 0
         print("ERROR: Failed to resolve feature paths", file=sys.stderr)
         return int(exc.code) if isinstance(exc.code, int) else 1
+
+    if paths_only:
+        payload = {"FEATURE_SPEC": str(paths.feature_spec), "IMPL_PLAN": str(paths.impl_plan),
+                   "FEATURE_DIR": str(paths.feature_dir), "BRANCH": paths.current_branch}
+        if json_mode:
+            sys.stdout.write(_json_line(payload))
+        else:
+            for key, value in payload.items():
+                print(f"{key}: {value}")
+        return 0
 
     paths.feature_dir.mkdir(parents=True, exist_ok=True)
 

@@ -153,3 +153,8 @@ class StepBase(ABC):
     def can_resume(self, state: dict[str, Any]) -> bool:
         """Return whether this step can be resumed from the given state."""
         return True
+
+    def observe_persisted_run_state(
+        self, config: dict[str, Any], state: dict[str, Any], project_root: str
+    ) -> None:
+        """Observe a committed run snapshot to update an optional sidecar."""

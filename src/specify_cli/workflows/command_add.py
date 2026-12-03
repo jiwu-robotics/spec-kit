@@ -248,6 +248,14 @@ def workflow_add(
             f"({cli._escape_markup(definition.id)}) installed"
         )
 
+    if not dev and from_url is None and version is None:
+        from .._assets import _locate_bundled_workflow
+
+        bundled = _locate_bundled_workflow(source)
+        if bundled is not None and source in {"speckit-loop", "speckit-loop-yolo"}:
+            _validate_and_install_local(bundled / "workflow.yml", f"bundled:{source}", expected_id=source)
+            return
+
     # Explicit local install (mirrors `extension add --dev`). --dev takes
     # precedence over --from so a URL that would be ignored is never fetched.
     if dev:

@@ -4617,6 +4617,8 @@ def test_invalid_local_recovery_ownership_modes_fail_explicitly(tmp_path, server
 @pytest.mark.parametrize("operation", ["install", "switch", "upgrade", "uninstall", "list", "list-catalog", "info-fallback"])
 def test_external_names_render_literally_without_breaking_committed_operations(tmp_path, server, monkeypatch, name, operation):
     monkeypatch.setattr("specify_cli._console.console.width", 240)
+    # Rich uses the dumb-terminal fallback unless both dimensions are set.
+    monkeypatch.setattr("specify_cli._console.console.height", 25)
     metadata = descriptor()
     metadata["integration"]["name"] = name
     code = implementation().replace('"name": "Sample Agent"', f'"name": {name!r}')

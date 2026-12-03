@@ -12,6 +12,9 @@ def workflow_run(
     input_values: list[str] | None = cli.typer.Option(
         None, "--input", "-i", help="Input values as key=value pairs"
     ),
+    stale_recovery_reason: str | None = cli.typer.Option(
+        None, "--recover-stale-lease", help="Reason the expired previous owner is safe to recover"
+    ),
     json_output: bool = cli.typer.Option(
         False,
         "--json",
@@ -135,6 +138,7 @@ def workflow_run(
             state = engine.execute(
                 definition,
                 inputs,
+                stale_recovery_reason=stale_recovery_reason,
                 installed_workflow_id=registered_id,
                 # Only persist an explicit root when the installed workflow
                 # genuinely belongs to a *different* project than the one

@@ -209,6 +209,12 @@ class CopilotIntegration(IntegrationBase):
         """Return the separator for the resolved Copilot layout."""
         return "-" if self.is_skills_mode(parsed_options, project_root) else "."
 
+    def is_multi_install_safe(
+        self, *, project_root: Path | None = None, parsed_options: dict[str, Any] | None = None
+    ) -> bool:
+        """Only Copilot's isolated skills layout supports co-installation."""
+        return self.is_skills_mode(parsed_options, project_root)
+
     def is_skills_mode(
         self,
         parsed_options: dict[str, Any] | None = None,
@@ -240,7 +246,7 @@ class CopilotIntegration(IntegrationBase):
                     manifest_files = IntegrationManifest.load(
                         self.key, Path(project_root)
                     ).files
-                except (OSError, ValueError):
+                except (OSError, RuntimeError, ValueError):
                     manifest_files = None
                 if manifest_files is not None and any(
                     path.startswith(".github/skills/speckit-")

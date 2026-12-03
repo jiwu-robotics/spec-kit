@@ -102,5 +102,6 @@ def test_none_coexists_with_a_safe_agent_without_force(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["status"] == "ok"
     result = runner.invoke(app, ["integration", "install", "copilot"])
-    assert result.exit_code == 1, result.output
-    assert "multi-install safe" in result.output
+    assert result.exit_code == 0, result.output
+    state = json.loads((project / ".specify/integration.json").read_text())
+    assert state["installed_integrations"] == ["none", "kiro-cli", "copilot"]

@@ -4,6 +4,7 @@
 [CmdletBinding()]
 param(
     [switch]$Json,
+    [switch]$PathsOnly,
     [switch]$Help,
     # Capture extra positional arguments to match Bash/Python behavior.
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -14,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 
 # Show help if requested
 if ($Help) {
-    Write-Output "Usage: ./setup-plan.ps1 [-Json] [-Help]"
+    Write-Output "Usage: ./setup-plan.ps1 [-Json] [-PathsOnly] [-Help]"
     Write-Output "  -Json     Output results in JSON format"
     Write-Output "  -Help     Show this help message"
     exit 0
@@ -29,10 +30,22 @@ if ($RemainingArgs.Count -gt 0) {
 . "$PSScriptRoot/common.ps1"
 
 # Get all paths and variables from common functions
-$paths = Get-FeaturePathsEnv -ReturnNullOnError
+$paths = Get-FeaturePathsEnv -ReturnNullOnError -NoPersist:$PathsOnly
 if (-not $paths) {
     [Console]::Error.WriteLine("ERROR: Failed to resolve feature paths")
     exit 1
+}
+
+if ($PathsOnly) {
+    if ($Json) {
+        [PSCustomObject]@{ FEATURE_SPEC = $paths.FEATURE_SPEC; IMPL_PLAN = $paths.IMPL_PLAN; FEATURE_DIR = $paths.FEATURE_DIR; BRANCH = $paths.CURRENT_BRANCH } | ConvertTo-AsciiJson
+    } else {
+        Write-Output "FEATURE_SPEC: $($paths.FEATURE_SPEC)"
+        Write-Output "IMPL_PLAN: $($paths.IMPL_PLAN)"
+        Write-Output "FEATURE_DIR: $($paths.FEATURE_DIR)"
+        Write-Output "BRANCH: $($paths.CURRENT_BRANCH)"
+    }
+    exit 0
 }
 
 # Ensure the feature directory exists

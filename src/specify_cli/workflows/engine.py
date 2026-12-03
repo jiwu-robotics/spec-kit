@@ -16,6 +16,7 @@ import re
 import tempfile
 import threading
 import uuid
+from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +29,7 @@ from ..integration_state import (
     try_read_integration_json,
 )
 from ..integrations.base import DISPATCH_SETTINGS, dispatch_setting_value_error
-from .base import RunStatus, StepContext
+from .base import RunStatus, StepBase, StepContext
 
 
 # -- Safe parsing ---------------------------------------------------------
@@ -768,6 +769,24 @@ class RunState:
         self.updated_at = self.created_at
         self.log_entries: list[dict[str, Any]] = []
         self.error: str | None = None
+        self._execution_lease_guard: Any = None
+        self.active_resumer: dict[str, Any] | None = None
+        self.lease_history: list[dict[str, Any]] = []
+        self._lease_terminal_saved = False
+        self.remediation: dict[str, Any] | None = None
+        self._persist_observer: Any = None
+
+    def set_persist_observer(self, observer: Any) -> None:
+        with self._lock:
+            self._persist_observer = observer
+
+    def set_execution_lease_guard(self, guard: Any) -> None:
+        with self._lock:
+            self._execution_lease_guard = guard
+
+    def record_lease_event(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            self.lease_history.append(event)
 
     @property
     def runs_dir(self) -> Path:
@@ -820,6 +839,32 @@ class RunState:
         return scopes
 
     def save(self) -> None:
+        with self._lock:
+            self._save_with_lease()
+
+    def _save_with_lease(self) -> None:
+        guard = self._execution_lease_guard() if self._execution_lease_guard else nullcontext()
+        with guard:
+            if (
+                self._execution_lease_guard is not None
+                and self.status not in (RunStatus.CREATED, RunStatus.RUNNING)
+                and not self._lease_terminal_saved
+                and self.active_resumer is not None
+            ):
+                self.record_lease_event({
+                    "event": "lease_released",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "owner_nonce": self.active_resumer["owner_nonce"],
+                })
+                self.active_resumer = None
+                self._lease_terminal_saved = True
+            self._save_checkpoint()
+            if self._persist_observer is not None:
+                with (self.runs_dir / "state.json").open(encoding="utf-8") as saved:
+                    snapshot = _safe_json_load(saved, "persisted workflow state")
+                self._persist_observer(snapshot)
+
+    def _save_checkpoint(self) -> None:
         """Persist current state to disk.
 
         Held under the run lock and written atomically (temp file + ``os.replace``)
@@ -852,6 +897,9 @@ class RunState:
                 "updated_at": self.updated_at,
                 "error": self.error,
                 "inputs": self.inputs,
+                "active_resumer": self.active_resumer,
+                "lease_history": self.lease_history,
+                "remediation": self.remediation,
             }
             if self.execution is not None:
                 state_data["execution"] = self.execution
@@ -997,6 +1045,18 @@ class RunState:
         state.created_at = state_data.get("created_at", "")
         state.updated_at = state_data.get("updated_at", "")
         state.error = state_data.get("error")
+        active_resumer = state_data.get("active_resumer")
+        lease_history = state_data.get("lease_history", [])
+        if active_resumer is not None and not isinstance(active_resumer, dict):
+            raise ValueError("Invalid run state: 'active_resumer' must be an object or null")
+        if not isinstance(lease_history, list):
+            raise ValueError("Invalid run state: 'lease_history' must be a list")
+        state.active_resumer = active_resumer
+        state.lease_history = lease_history
+        remediation = state_data.get("remediation")
+        if remediation is not None and not isinstance(remediation, dict):
+            raise ValueError("Invalid run state: 'remediation' must be an object or null")
+        state.remediation = remediation
         state.execution = state_data.get("execution")
         if "execution" in state_data:
             from ._execution import validate_execution
@@ -1026,6 +1086,12 @@ class RunState:
         return state
 
     def append_log(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            guard = self._execution_lease_guard() if self._execution_lease_guard else nullcontext()
+            with guard:
+                self._append_log_owned(entry)
+
+    def _append_log_owned(self, entry: dict[str, Any]) -> None:
         """Append a log entry to the run log.
 
         Held under ``_log_lock`` so concurrent fan-out workers serialize their
@@ -1077,6 +1143,62 @@ class WorkflowEngine:
             load_installed_integrations(self.project_root)
         except OSError as exc:
             raise IntegrationInstallError(f"Cannot load installed integrations: {exc}") from exc
+
+    @staticmethod
+    def _attach_run_lease(state: RunState, lease: Any) -> None:
+        state.set_execution_lease_guard(lease.ownership_guard)
+        state.active_resumer = dict(lease.record)
+        state.record_lease_event({
+            "event": "lease_reclaimed" if lease.recovered_lease else "lease_acquired",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "owner_nonce": lease.owner_nonce,
+            "recovered_owner_nonce": (
+                lease.recovered_lease.get("owner_nonce") if lease.recovered_lease else None
+            ),
+            "recovery_reason": lease.record.get("recovery_reason"),
+        })
+
+    @staticmethod
+    def _configure_state_observer(definition: WorkflowDefinition, state: RunState, registry: dict[str, Any], project_root: Path) -> None:
+        workflow = definition.data.get("workflow")
+        config = workflow.get("state_observer") if isinstance(workflow, dict) else None
+        if config is None:
+            return
+        if not isinstance(config, dict):
+            raise ValueError("'workflow.state_observer' must be a mapping.")
+        type_key = config.get("type")
+        if not isinstance(type_key, str) or not type_key:
+            raise ValueError("'workflow.state_observer.type' must name a step type.")
+        observer = registry.get(type_key)
+        if observer is None:
+            raise ValueError(f"Workflow state observer step type is not registered: {type_key!r}.")
+        hook = getattr(observer, "observe_persisted_run_state", None)
+        if not callable(hook) or type(observer).observe_persisted_run_state is StepBase.observe_persisted_run_state:
+            raise ValueError(f"Workflow state observer {type_key!r} does not support persisted-state observation.")
+        state.set_persist_observer(lambda snapshot: hook(config, snapshot, str(project_root)))
+
+    def _release_run_lease(self, lease: Any) -> None:
+        self._release_execution_lease(self._execution_state.get(), lease, persist_state=False)
+
+    @staticmethod
+    def _release_execution_lease(state: RunState | None, lease: Any, *, persist_state: bool = True) -> None:
+        from .lease import RunLeaseLostError
+
+        lease.stop_heartbeat()
+        try:
+            if persist_state and state is not None and not state._checkpoint_failed and state.runs_dir.joinpath("state.json").exists():
+                state.active_resumer = None
+                state.record_lease_event({
+                    "event": "lease_released",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "owner_nonce": lease.owner_nonce,
+                })
+                try:
+                    state.save()
+                except RunLeaseLostError:
+                    pass
+        finally:
+            lease.release()
 
     def load_workflow(self, source: str | Path) -> WorkflowDefinition:
         """Load a workflow from an installed ID or a local YAML path.
@@ -1141,6 +1263,48 @@ class WorkflowEngine:
         run_id: str | None = None,
         installed_workflow_id: str | None = None,
         installed_registry_root: Path | None = None,
+        stale_recovery_reason: str | None = None,
+    ) -> RunState:
+        from .lease import RunLeaseManager
+
+        # Match the official preflight: invalid inputs must create no run files.
+        self._execution_state.set(None)
+        self._load_integrations()
+        dispatch_errors = _dispatch_default_errors(definition)
+        if dispatch_errors:
+            raise ValueError(" ".join(dispatch_errors))
+        effective_id = run_id
+        if effective_id is None:
+            effective_id = os.environ.get("SPECKIT_WORKFLOW_RUN_ID", "").strip() or str(uuid.uuid4())[:8]
+        RunState(
+            run_id=effective_id,
+            workflow_id=definition.id,
+            project_root=self.project_root,
+            installed_workflow_id=installed_workflow_id,
+            installed_registry_root=str(installed_registry_root) if installed_registry_root is not None else None,
+        )
+        self._resolve_inputs(definition, inputs or {})
+        run_dir = self.project_root / ".specify" / "workflows" / "runs" / effective_id
+        lease = RunLeaseManager(run_dir).acquire(recovery_reason=stale_recovery_reason)
+        lease.start_heartbeat()
+        self._execution_state.set(None)
+        try:
+            return self._execute_owned(
+                definition, inputs, effective_id, installed_workflow_id,
+                installed_registry_root, _lease=lease,
+            )
+        finally:
+            self._release_run_lease(lease)
+
+    def _execute_owned(
+        self,
+        definition: WorkflowDefinition,
+        inputs: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        installed_workflow_id: str | None = None,
+        installed_registry_root: Path | None = None,
+        *,
+        _lease: Any,
     ) -> RunState:
         """Execute a workflow definition.
 
@@ -1164,7 +1328,6 @@ class WorkflowEngine:
         The final ``RunState`` after execution completes (or pauses).
         """
         self._execution_state.set(None)
-        self._load_integrations()
         dispatch_default_errors = _dispatch_default_errors(definition)
         if dispatch_default_errors:
             raise ValueError(" ".join(dispatch_default_errors))
@@ -1189,6 +1352,7 @@ class WorkflowEngine:
             ),
         )
         self._execution_state.set(state)
+        self._attach_run_lease(state, _lease)
 
         # Validate inputs before creating or replacing any run artifacts.
         resolved_inputs = self._resolve_inputs(definition, inputs or {})
@@ -1201,6 +1365,7 @@ class WorkflowEngine:
             yaml.safe_dump(definition.data, f, sort_keys=False, allow_unicode=True)
 
         state.inputs = resolved_inputs
+        self._configure_state_observer(definition, state, STEP_REGISTRY, self.project_root)
         workflow_dir = workflow_dir_for(definition)
         state.workflow_dir = workflow_dir
         state.status = RunStatus.RUNNING
@@ -1246,6 +1411,33 @@ class WorkflowEngine:
         self,
         run_id: str,
         inputs: dict[str, Any] | None = None,
+        stale_recovery_reason: str | None = None,
+        *,
+        legacy_origin: tuple[bool, str | None] | None = None,
+    ) -> RunState:
+        from .lease import RunLeaseManager
+
+        state = RunState.load(run_id, self.project_root)
+        if state.status not in (RunStatus.PAUSED, RunStatus.FAILED) and not (
+            state.status == RunStatus.RUNNING and stale_recovery_reason
+        ):
+            raise ValueError(f"Cannot resume run {run_id!r} with status {state.status.value!r}.")
+        lease = RunLeaseManager(state.runs_dir).acquire(recovery_reason=stale_recovery_reason)
+        lease.start_heartbeat()
+        self._execution_state.set(None)
+        try:
+            return self._resume_owned(run_id, inputs, _lease=lease, _recovery_reason=stale_recovery_reason, _legacy_origin=legacy_origin)
+        finally:
+            self._release_run_lease(lease)
+
+    def _resume_owned(
+        self,
+        run_id: str,
+        inputs: dict[str, Any] | None = None,
+        *,
+        _lease: Any,
+        _recovery_reason: str | None,
+        _legacy_origin: tuple[bool, str | None] | None,
     ) -> RunState:
         """Resume a paused or failed workflow run.
 
@@ -1259,7 +1451,12 @@ class WorkflowEngine:
         self._load_integrations()
         state = RunState.load(run_id, self.project_root)
         self._execution_state.set(state)
-        if state.status not in (RunStatus.PAUSED, RunStatus.FAILED):
+        self._attach_run_lease(state, _lease)
+        if _legacy_origin is not None and not state.installed_origin_tracked:
+            state.installed_origin_tracked, state.installed_workflow_id = _legacy_origin
+        if state.status not in (RunStatus.PAUSED, RunStatus.FAILED) and not (
+            state.status == RunStatus.RUNNING and _recovery_reason
+        ):
             msg = f"Cannot resume run {run_id!r} with status {state.status.value!r}."
             raise ValueError(msg)
 
@@ -1304,6 +1501,18 @@ class WorkflowEngine:
         if inputs:
             state.inputs = self._merge_inputs(definition, state.inputs, inputs)
 
+        if state.status == RunStatus.FAILED and isinstance(definition.inputs, dict):
+            if isinstance(definition.inputs.get("remediation_note"), dict):
+                note = state.inputs.get("remediation_note")
+                if not isinstance(note, str) or not note.strip():
+                    raise ValueError("A non-empty remediation_note is required before retrying a failed workflow stage.")
+                state.remediation = {
+                    "failed_step_id": state.current_step_id,
+                    "previous_error": state.error,
+                    "note": note.strip(),
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                }
+
         # Restore context
         context = StepContext(
             inputs=state.inputs,
@@ -1321,6 +1530,7 @@ class WorkflowEngine:
 
         from . import STEP_REGISTRY
 
+        self._configure_state_observer(definition, state, STEP_REGISTRY, self.project_root)
         state.error = None
         state.status = RunStatus.RUNNING
         state.save()

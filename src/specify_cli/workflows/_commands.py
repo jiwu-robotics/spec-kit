@@ -991,12 +991,15 @@ def _failed_step_error(state: Any) -> str | None:
 
 def _workflow_run_payload(state: Any) -> dict[str, Any]:
     """Machine-readable summary of a run/resume outcome."""
+    from .lease import read_run_lease
+
     payload = {
         "run_id": state.run_id,
         "workflow_id": state.workflow_id,
         "status": state.status.value,
         "current_step_id": state.current_step_id,
         "current_step_index": state.current_step_index,
+        "active_resumer": read_run_lease(state.runs_dir),
     }
     gate = _gate_outcome(state)
     if gate is not None:

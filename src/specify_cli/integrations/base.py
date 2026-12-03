@@ -362,6 +362,10 @@ class IntegrationBase(ABC):
     and command directory. Registry tests enforce these invariants.
     """
 
+    def is_multi_install_safe(self, *, project_root: Path | None = None, parsed_options: dict[str, Any] | None = None) -> bool:
+        """Resolve co-install safety for this integration's selected layout."""
+        return self.multi_install_safe
+
     supported_dispatch_settings: frozenset[str] = frozenset()
     """Per-step dispatch settings (``DISPATCH_SETTINGS``) this integration translates.
 
